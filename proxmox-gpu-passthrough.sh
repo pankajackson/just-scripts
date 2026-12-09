@@ -31,7 +31,7 @@ F_UNSAFE="/etc/modprobe.d/gpupt-unsafe-interrupts.conf"
 # ---------------------------------------------------------------- options
 ASSUME_YES=0
 DRY_RUN=0
-GPU_ARG=""
+GPU_ARGS=()
 XVGA=""
 EFI_STORAGE=""
 SECURE_BOOT=0
@@ -99,7 +99,7 @@ ask_always() {
 
 # ---------------------------------------------------------------- environment detection
 CPU=""; CPU_NAME=""; BOOTLOADER=""; CMDLINE_FILE=""
-GPU_SLOT=""; FB_RELEASE=0
+GPU_SLOT=""; GPU_SLOTS=(); FB_RELEASE=0
 
 require_root() { [[ $EUID -eq 0 ]] || die "Run as root."; }
 require_qm()   { command -v qm >/dev/null 2>&1 || die "Proxmox VE tools (qm) not found — VM commands must run on a PVE node."; }
@@ -138,9 +138,9 @@ pci_id() { local v d; v=$(<"/sys/bus/pci/devices/$1/vendor"); d=$(<"/sys/bus/pci
 
 slot_funcs() { local f; for f in /sys/bus/pci/devices/"$1".*; do [[ -e $f ]] && basename "$f"; done; }
 
-gpu_ids() {  # comma separated vendor:device list for every function of the selected slot
-  local f
-  for f in $(slot_funcs "$GPU_SLOT"); do pci_id "$f"; echo; done | sort -u | paste -sd, -
+gpu_ids() {  # comma separated vendor:device list for every function of slot $1
+  local slot="${1:-$GPU_SLOT}" f
+  for f in $(slot_funcs "$slot"); do pci_id "$f"; echo; done | sort -u | paste -sd, -
 }
 
 gpu_name()   { lspci -Dnn -s "${1}.0" 2>/dev/null | cut -d' ' -f2-; }
@@ -163,17 +163,22 @@ group_foreign() {  # non-bridge devices sharing the IOMMU group with slot $1 (ot
 
 gpu_slots() { list_gpus | awk '{print $1}' | sed 's/\.[0-7]$//' | sort -u; }
 
-select_gpu() {  # $1 = interactive | soft
-  local mode="${1:-interactive}" cand=() s i ans
-  if [[ -n $GPU_ARG ]]; then
-    GPU_SLOT=$(norm_slot "$GPU_ARG")
-  elif [[ -r $STATE_FILE ]] && GPU_SLOT=$(sed -n 's/^GPU_SLOT=//p' "$STATE_FILE") && [[ -n $GPU_SLOT ]]; then
-    :
+select_gpu() {  # $1 = interactive | soft; --gpu may be repeated or comma-separated
+  local mode="${1:-interactive}" cand=() s i ans raw
+  GPU_SLOTS=()
+  if (( ${#GPU_ARGS[@]} )); then
+    for raw in "${GPU_ARGS[@]}"; do
+      IFS=',' read -ra cand <<<"$raw"
+      for s in "${cand[@]}"; do [[ -n $s ]] && GPU_SLOTS+=("$(norm_slot "$s")"); done
+    done
+    mapfile -t GPU_SLOTS < <(printf '%s\n' "${GPU_SLOTS[@]}" | sort -u)
+  elif [[ -r $STATE_FILE ]] && s=$(sed -n 's/^GPU_SLOT=//p' "$STATE_FILE") && [[ -n $s ]]; then
+    GPU_SLOTS=("$s")
   else
     mapfile -t cand < <(gpu_slots)
     case ${#cand[@]} in
       0) [[ $mode == soft ]] && return 1; die "No GPU found (lspci shows no VGA/3D/Display device).";;
-      1) GPU_SLOT="${cand[0]}";;
+      1) GPU_SLOTS=("${cand[0]}");;
       *)
         [[ $mode == soft ]] && return 1
         [[ -t 0 && $ASSUME_YES -eq 0 ]] || die "Multiple GPUs found — choose one with --gpu <addr> (see: $PROG list)."
@@ -181,10 +186,14 @@ select_gpu() {  # $1 = interactive | soft
         i=1; for s in "${cand[@]}"; do printf '  %d) %s  %s\n' "$i" "$s" "$(gpu_name "$s")"; i=$((i+1)); done
         read -r -p "Select the GPU to pass through [1-${#cand[@]}]: " ans
         [[ $ans =~ ^[0-9]+$ ]] && (( ans >= 1 && ans <= ${#cand[@]} )) || die "Invalid selection."
-        GPU_SLOT="${cand[$((ans-1))]}";;
+        GPU_SLOTS=("${cand[$((ans-1))]}");;
     esac
   fi
-  [[ -e /sys/bus/pci/devices/${GPU_SLOT}.0 ]] || { [[ $mode == soft ]] && return 1; die "PCI device ${GPU_SLOT}.0 does not exist."; }
+  (( ${#GPU_SLOTS[@]} )) || { [[ $mode == soft ]] && return 1; die "No GPU selected."; }
+  for s in "${GPU_SLOTS[@]}"; do
+    [[ -e /sys/bus/pci/devices/${s}.0 ]] || { [[ $mode == soft ]] && return 1; die "PCI device ${s}.0 does not exist."; }
+  done
+  GPU_SLOT="${GPU_SLOTS[0]}"
   return 0
 }
 
@@ -195,8 +204,11 @@ banner() {
   info "CPU:        $CPU_NAME  → ${BOLD}$CPU${N}"
   info "Bootloader: ${BOLD}$BOOTLOADER${N}  (cmdline file: $CMDLINE_FILE)"
   if [[ -n $GPU_SLOT ]]; then
-    info "GPU:        ${BOLD}$(gpu_name "$GPU_SLOT")${N}"
-    info "            slot $GPU_SLOT  ids $(gpu_ids)  driver $(dev_driver "${GPU_SLOT}.0")  IOMMU group $(gpu_group "$GPU_SLOT" || echo '?')$(gpu_is_boot "$GPU_SLOT" && echo '  [HOST BOOT GPU]')"
+    local s
+    for s in "${GPU_SLOTS[@]}"; do
+      info "GPU:        ${BOLD}$(gpu_name "$s")${N}"
+      info "            slot $s  ids $(gpu_ids "$s")  driver $(dev_driver "${s}.0")  IOMMU group $(gpu_group "$s" || echo '?')$(gpu_is_boot "$s" && echo '  [HOST BOOT GPU]')"
+    done
   fi
 }
 
@@ -587,30 +599,34 @@ other_same_vendor_gpus() {
 }
 
 configure_node() {
-  local tmp vend drivers=() d id dev f other
+  local tmp vend drivers=() d id dev f other s all_ids="" has_nvidia=0
   require_root; detect_cpu; select_gpu interactive; detect_bootloader
   banner
 
   # ---- safety warnings
-  if gpu_is_boot "$GPU_SLOT"; then
-    echo
-    warn "This is the host's boot GPU. Passing it through means the host console/monitor goes dark."
-    warn "Make sure you can reach the node over SSH or the web UI (https://<ip>:8006)."
-    if [[ $(gpu_slots | wc -l) -eq 1 ]]; then warn "It is also the ONLY GPU in this machine."; fi
-    confirm "Continue configuring this GPU for passthrough?" || { echo "Aborted."; exit 1; }
-    if ask_always "Also release the boot framebuffer (video=efifb:off, video=vesafb:off, initcall_blacklist=sysfb_init)? Needed for boot-GPU passthrough"; then FB_RELEASE=1; fi
-  fi
+  for s in "${GPU_SLOTS[@]}"; do
+    if gpu_is_boot "$s"; then
+      echo
+      warn "GPU $s is the host's boot GPU. Passing it through means the host console/monitor goes dark."
+      warn "Make sure you can reach the node over SSH or the web UI (https://<ip>:8006)."
+      if [[ $(gpu_slots | wc -l) -eq 1 ]]; then warn "It is also the ONLY GPU in this machine."; fi
+      confirm "Continue configuring this GPU for passthrough?" || { echo "Aborted."; exit 1; }
+      if ask_always "Also release the boot framebuffer (video=efifb:off, video=vesafb:off, initcall_blacklist=sysfb_init)? Needed for boot-GPU passthrough"; then FB_RELEASE=1; fi
+    fi
+  done
 
   # same-ID duplicates would be bound too
-  for id in $(gpu_ids | tr ',' ' '); do
+  for s in "${GPU_SLOTS[@]}"; do all_ids+="$(gpu_ids "$s"),"; done
+  all_ids="${all_ids%,}"
+  for id in $(tr ',' ' ' <<<"$all_ids"); do
     for dev in /sys/bus/pci/devices/*; do
-      f=$(basename "$dev"); [[ ${f%.*} == "$GPU_SLOT" ]] && continue
+      f=$(basename "$dev"); local selected=0; for s in "${GPU_SLOTS[@]}"; do [[ ${f%.*} == "$s" ]] && selected=1; done; (( selected )) && continue
       [[ "$(pci_id "$f")" == "$id" ]] && warn "Device $f has the same PCI id ($id) and will ALSO be bound to vfio-pci."
     done
   done
 
   tmp="$TMP/node"; mkdir -p "$tmp"
-  txn_begin node "configure node: GPU $GPU_SLOT ($(gpu_name "$GPU_SLOT")), $CPU, $BOOTLOADER"
+  txn_begin node "configure node: GPUs ${GPU_SLOTS[*]}, $CPU, $BOOTLOADER"
   CHG_BOOT=0; CHG_MOD=0
   local rc
 
@@ -628,20 +644,28 @@ configure_node() {
 
   # 3) bind GPU to vfio-pci
   section "3/6  Bind GPU to vfio-pci"
-  { echo "# Managed by gpupt — bind $(gpu_name "$GPU_SLOT") to vfio-pci"
-    echo "options vfio-pci ids=$(gpu_ids)"; } >"$tmp/vfio"
+  { echo "# Managed by gpupt — bind GPUs ${GPU_SLOTS[*]} to vfio-pci"
+    echo "options vfio-pci ids=$(tr ',' '\n' <<<"$all_ids" | sort -u | paste -sd, -)"; } >"$tmp/vfio"
   apply_file "$F_VFIO" "$tmp/vfio"; rc=$?; [[ $rc -eq 0 ]] && CHG_MOD=1
 
   # 4) keep host GPU drivers away
   section "4/6  Host GPU driver handling"
   vend=$(gpu_vendor "$GPU_SLOT")
-  case $vend in
-    10de) drivers=(nouveau nvidia nvidiafb nvidia_drm);;
-    1002) drivers=(radeon amdgpu);;
-    8086) drivers=(i915);;
-    *)    drivers=();;
-  esac
-  other=$(other_same_vendor_gpus)
+  for s in "${GPU_SLOTS[@]}"; do
+    case $(gpu_vendor "$s") in
+      10de) drivers+=(nouveau nvidia nvidiafb nvidia_drm); has_nvidia=1;;
+      1002) drivers+=(radeon amdgpu);;
+      8086) drivers+=(i915);;
+    esac
+  done
+  mapfile -t drivers < <(printf '%s\n' "${drivers[@]}" | sed '/^$/d' | sort -u)
+  other=0
+  while read -r s; do
+    [[ -z $s ]] && continue
+    local chosen=0; for f in "${GPU_SLOTS[@]}"; do [[ $s == "$f" ]] && chosen=1; done
+    (( chosen )) && continue
+    for f in "${GPU_SLOTS[@]}"; do [[ $(gpu_vendor "$s") == "$(gpu_vendor "$f")" ]] && other=$((other+1)) && break; done
+  done < <(gpu_slots)
   if (( ${#drivers[@]} == 0 )); then
     ok "No host driver handling needed for vendor $vend"
   else
@@ -656,7 +680,7 @@ configure_node() {
 
   # 5) KVM MSR handling (NVIDIA / Windows guests)
   section "5/6  KVM MSR handling"
-  if [[ $IGNORE_MSRS == 1 || ( -z $IGNORE_MSRS && $vend == 10de ) ]]; then
+  if [[ $IGNORE_MSRS == 1 || ( -z $IGNORE_MSRS && $has_nvidia -eq 1 ) ]]; then
     printf '%s\n' "# Managed by gpupt — avoid MSR-related BSODs in Windows guests (NVIDIA)" \
       "options kvm ignore_msrs=1 report_ignored_msrs=0" >"$tmp/kvm"
     apply_file "$F_KVM" "$tmp/kvm"; rc=$?; [[ $rc -eq 0 ]] && CHG_MOD=1
@@ -698,14 +722,14 @@ conf_set() {  # file key value — set key inside the main (non-snapshot) sectio
     END { if (!done) print k ": " v }' "$1" >"$1.new" && mv "$1.new" "$1"
 }
 
-build_hostpci_value() {  # $1 = existing value (may be empty)
+build_hostpci_value() {  # $1 = existing value (may be empty), $2 = slot
   local old="$1" rest="" o v
   local -a parts=() opts=()
   [[ $old == *,* ]] && rest="${old#*,}"
   IFS=',' read -ra parts <<<"$rest"
   for o in "${parts[@]}"; do [[ -z $o || $o == pcie=* || $o == x-vga=* ]] && continue; opts+=("$o"); done
-  v="$GPU_SLOT,pcie=1"
-  [[ $XVGA == 1 ]] && v+=",x-vga=1"
+  v="$2,pcie=1"
+  [[ $XVGA == 1 && $2 == "$GPU_SLOT" ]] && v+=",x-vga=1"
   for o in "${opts[@]}"; do v+=",$o"; done
   printf '%s' "$v"
 }
@@ -718,7 +742,6 @@ configure_vm() {
   [[ -r $conf ]] || die "VM $vmid not found on this node."
   detect_cpu; detect_bootloader; select_gpu interactive
   banner
-  short="${GPU_SLOT#0000:}"
 
   # node readiness (only failures are printed)
   sf=$F; sp=$P; sw=$W; P=0; W=0; F=0
@@ -733,10 +756,14 @@ configure_vm() {
   status=$(qm status "$vmid" 2>/dev/null | awk '{print $2}')
   [[ $status == running ]] && warn "VM $vmid is running. Changes are staged; a full stop → start (not a guest reboot) is needed."
 
-  for f in "$PVE_QEMU_DIR"/*.conf; do
-    v=$(basename "$f" .conf); [[ $v == "$vmid" ]] && continue
-    sed '/^\[/,$d' "$f" | grep -qE "^hostpci[0-9]+: *(0000:)?${short}(\.[0-7])?(,|\$)" \
-      && warn "GPU is already assigned to VM $v ($(qm status "$v" 2>/dev/null | awk '{print $2}')) — they cannot run simultaneously."
+  local requested short
+  for requested in "${GPU_SLOTS[@]}"; do
+    short="${requested#0000:}"
+    for f in "$PVE_QEMU_DIR"/*.conf; do
+      v=$(basename "$f" .conf); [[ $v == "$vmid" ]] && continue
+      sed '/^\[/,$d' "$f" | grep -qE "^hostpci[0-9]+: *(0000:)?${short}(\.[0-7])?(,|\$)" \
+        && warn "GPU $requested is already assigned to VM $v ($(qm status "$v" 2>/dev/null | awk '{print $2}')) — they cannot run simultaneously."
+    done
   done
 
   # x-vga decision
@@ -779,16 +806,19 @@ configure_vm() {
   # balloon
   cur=$(vm_get "$vmid" balloon)
   if [[ $cur != 0 ]]; then conf_set "$new" balloon 0; qm_args+=(--balloon 0); fi
-  # hostpci
-  line=$(vm_main "$vmid" | grep -E "^hostpci[0-9]+: *(0000:)?${short}(\.[0-7])?(,|\$)" | head -1)
-  if [[ -n $line ]]; then idx="${line%%:*}"; idx="${idx#hostpci}"; cur="${line#*: }"
-  else
-    idx=""; for v in $(seq 0 15); do vm_main "$vmid" | grep -q "^hostpci$v:" || { idx=$v; break; }; done
-    [[ -n $idx ]] || die "All 16 hostpci slots are used."
-    cur=""
-  fi
-  v=$(build_hostpci_value "$cur")
-  if [[ $v != "$cur" ]]; then conf_set "$new" "hostpci$idx" "$v"; qm_args+=("--hostpci$idx" "$v"); fi
+  # hostpci: assign each requested GPU to a separate hostpci entry
+  local s gpu_short gpu_line gpu_cur gpu_idx gpu_val
+  for s in "${GPU_SLOTS[@]}"; do
+    gpu_short="${s#0000:}"
+    gpu_line=$(sed '/^\[/,$d' "$new" | grep -E "^hostpci[0-9]+: *(0000:)?${gpu_short}(\.[0-7])?(,|\$)" | head -1)
+    if [[ -n $gpu_line ]]; then gpu_idx="${gpu_line%%:*}"; gpu_idx="${gpu_idx#hostpci}"; gpu_cur="${gpu_line#*: }"
+    else
+      gpu_idx=""; for v in $(seq 0 15); do grep -q "^hostpci$v:" "$new" || { gpu_idx=$v; break; }; done
+      [[ -n $gpu_idx ]] || die "All 16 hostpci slots are used."; gpu_cur=""
+    fi
+    gpu_val=$(build_hostpci_value "$gpu_cur" "$s")
+    if [[ $gpu_val != "$gpu_cur" ]]; then conf_set "$new" "hostpci$gpu_idx" "$gpu_val"; qm_args+=("--hostpci$gpu_idx" "$gpu_val"); fi
+  done
   # vga
   if [[ $XVGA == 1 && $(vm_get "$vmid" vga) != none ]]; then conf_set "$new" vga none; qm_args+=(--vga none); fi
 
@@ -802,7 +832,7 @@ configure_vm() {
   echo; echo "This will run:"; echo "  ${BOLD}qm set $vmid ${qm_args[*]}${N}"
   if ! confirm "Apply these changes to VM $vmid?"; then warn "Nothing changed."; return 0; fi
 
-  txn_begin "vm$vmid" "configure vm $vmid: GPU $GPU_SLOT"
+  txn_begin "vm$vmid" "configure vm $vmid: GPUs ${GPU_SLOTS[*]}"
   txn_backup_file "$conf"; txn_note "VM|$vmid"
   log "RUN qm set $vmid ${qm_args[*]}"
   if ! qm set "$vmid" "${qm_args[@]}"; then
@@ -963,6 +993,8 @@ ${BOLD}COMMANDS${N}
 
 ${BOLD}OPTIONS${N}
   --gpu <addr>              GPU to use, e.g. 01:00 or 0000:01:00.0 (remembered afterwards)
+                            Repeat --gpu or use a comma-separated list for multiple GPUs
+  --non-interactive         Alias for --yes; requires --gpu when selection is ambiguous
   -n, --dry-run             Show what would change; write nothing, run nothing
   -y, --yes                 Auto-approve prompts (diffs are still printed;
                             boot-GPU framebuffer release and reboot are always asked)
@@ -979,7 +1011,8 @@ ${BOLD}TYPICAL FLOW${N}
   $PROG list
   $PROG check
   $PROG configure node        # then reboot
-  $PROG configure vm 101      # then: qm stop 101 && qm start 101
+  $PROG configure vm 101 --gpu 01:00 --gpu 02:00 --yes
+                              # then: qm stop 101 && qm start 101
   $PROG rollback last         # if anything went wrong
 
 State & rollback points live in $STATE_DIR, log in $LOG_FILE.
@@ -990,10 +1023,10 @@ main() {
   local -a POS=()
   while (($#)); do
     case "$1" in
-      -y|--yes)            ASSUME_YES=1;;
+      -y|--yes|--non-interactive) ASSUME_YES=1;;
       -n|--dry-run)        DRY_RUN=1;;
-      --gpu)               GPU_ARG="${2:-}"; shift;;
-      --gpu=*)             GPU_ARG="${1#*=}";;
+      --gpu)               [[ -n ${2:-} ]] || die "--gpu requires an address"; GPU_ARGS+=("$2"); shift;;
+      --gpu=*)             GPU_ARGS+=("${1#*=}");;
       --x-vga)             XVGA=1;;
       --no-x-vga)          XVGA=0;;
       --efi-storage)       EFI_STORAGE="${2:-}"; shift;;
