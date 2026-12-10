@@ -25,6 +25,15 @@ Typical workflow, using the actual GPU PCI address and VM ID for your system:
 qm stop 101 && qm start 101
 ```
 
+For a VM provisioning pipeline, pass every GPU explicitly and use `--non-interactive` (an alias for `--yes`). Repeat `--gpu` or provide a comma-separated list; each GPU is assigned a separate `hostpci` slot:
+
+```sh
+./proxmox-gpu-passthrough.sh configure vm 101 --gpu 01:00 --gpu 02:00 --non-interactive
+# Equivalent: --gpu 01:00,02:00
+```
+
+When run interactively without `--gpu`, the script offers a numbered choice if it finds multiple GPUs. A non-interactive run with multiple GPUs must name the target GPU(s), so a pipeline never selects a device by accident. Set `--x-vga` or `--no-x-vga` in automation to make the display choice explicit.
+
 The script detects the host CPU and bootloader, and remembers the selected GPU. Use `--dry-run` to preview changes. Configuration writes tool-owned files, updates initramfs/bootloader configuration, or edits the VM config; it creates rollback points first. Inspect them with `backups`, and undo with `rollback last` or a specific rollback ID. Host changes require a reboot to take full effect. Use `--help` for options such as EFI storage, Secure Boot, and `--x-vga`. `--yes` approves ordinary prompts; risky boot-framebuffer and reboot prompts still require confirmation. The `--unsafe-interrupts` option weakens interrupt isolation and should only be used if hardware does not support interrupt remapping.
 
 ## Windows remote access helpers
